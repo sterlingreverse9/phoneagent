@@ -9,6 +9,7 @@ import android.widget.*
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
         val prefs = getSharedPreferences("agent", MODE_PRIVATE)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -20,25 +21,23 @@ class MainActivity : Activity() {
             setText(prefs.getString("key", ""))
         }
         val goal = EditText(this).apply { hint = "What should I do?" }
-        val enable = Button(this).apply {
-            text = "Turn on Accessibility"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
+        fun button(name: String, onTap: () -> Unit) = Button(this).apply {
+            text = name
+            setOnClickListener { onTap() }
         }
-        val run = Button(this).apply {
-            text = "Run"
-            setOnClickListener {
-                prefs.edit().putString("key", key.text.toString().trim()).apply()
-                val service = AgentService.instance
-                if (service == null) {
-                    Toast.makeText(this@MainActivity, "Turn on Accessibility first", Toast.LENGTH_LONG).show()
-                } else {
-                    service.start(goal.text.toString())
-                }
-            }
+        fun agent(use: (AgentService) -> Unit) {
+            prefs.edit().putString("key", key.text.toString().trim()).apply()
+            val s = AgentService.instance
+            if (s == null) Toast.makeText(this, "Turn on Accessibility first", Toast.LENGTH_LONG).show()
+            else use(s)
         }
-        listOf(key, goal, enable, run).forEach { box.addView(it) }
+        box.addView(key)
+        box.addView(goal)
+        box.addView(button("Turn on Accessibility") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        box.addView(button("Run") { agent { it.start(goal.text.toString()) } })
+        box.addView(button("Live mode") { agent { it.startLive() } })
         setContentView(box)
     }
 }
