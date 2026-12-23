@@ -456,8 +456,8 @@ If the user asked for several tasks, do all of them in order before done. Never 
                     .getJSONObject("content").getJSONArray("parts")
                 return (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }
             }
-            problem = "Gemini $code"
-            if (code != 503 && code != 429) break
+            problem = "Gemini $code ($model)"
+            if (code != 404 && code != 503 && code != 429) break
         }
         throw Exception(problem)
     }
@@ -469,7 +469,7 @@ If the user asked for several tasks, do all of them in order before done. Never 
         val body = JSONObject()
             .put("contents", contents(prompt))
             .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-        val lite = listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite")
+        val lite = listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
         val models = if (hard) listOf("gemini-3.8-flash") + lite else lite
         val raw = gemini(models, body, key).trim()
         return if (raw.startsWith("[")) JSONArray(raw).getJSONObject(0) else JSONObject(raw)
@@ -479,6 +479,6 @@ If the user asked for several tasks, do all of them in order before done. Never 
         val body = JSONObject()
             .put("contents", contents("Answer in 2 short sentences, Hindi in Devanagari, English words in Latin: $query"))
             .put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
-        return gemini(listOf("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"), body, key)
+        return gemini(listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"), body, key)
     }
 }
