@@ -5,14 +5,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
-      - run: gradle assembleDebug
+      - run: |
+          set -o pipefail
+          gradle assembleDebug 2>&1 | tee log.txt || {
+            msg=$(grep -E -A6 '^e:|What went wrong' log.txt | head -30)
+            echo "::error::${msg//$'\n'/%0A}"
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: PhoneAgent
