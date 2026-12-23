@@ -15,29 +15,42 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 40, 40, 40)
         }
-        val key = EditText(this).apply {
-            hint = "Gemini API key"
+        fun field(label: String, name: String) = EditText(this).apply {
+            hint = label
             inputType = 129
-            setText(prefs.getString("key", ""))
+            setText(prefs.getString(name, ""))
         }
+        val key = field("Gemini API key", "key")
+        val sarvam = field("Sarvam API key", "sarvam")
         val goal = EditText(this).apply { hint = "What should I do?" }
+        val hindi = CheckBox(this).apply {
+            text = "Listen in Hindi"
+            isChecked = prefs.getBoolean("hindi", true)
+        }
         fun button(name: String, onTap: () -> Unit) = Button(this).apply {
             text = name
             setOnClickListener { onTap() }
         }
         fun agent(use: (AgentService) -> Unit) {
-            prefs.edit().putString("key", key.text.toString().trim()).apply()
+            prefs.edit()
+                .putString("key", key.text.toString().trim())
+                .putString("sarvam", sarvam.text.toString().trim())
+                .putBoolean("hindi", hindi.isChecked)
+                .apply()
             val s = AgentService.instance
             if (s == null) Toast.makeText(this, "Turn on Accessibility first", Toast.LENGTH_LONG).show()
             else use(s)
         }
-        box.addView(key)
-        box.addView(goal)
+        listOf(key, sarvam, goal, hindi).forEach { box.addView(it) }
         box.addView(button("Turn on Accessibility") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
         box.addView(button("Run") { agent { it.start(goal.text.toString()) } })
         box.addView(button("Live mode") { agent { it.startLive() } })
+        box.addView(button("Clear memory") {
+            prefs.edit().remove("facts").remove("log").apply()
+            Toast.makeText(this, "Memory cleared", Toast.LENGTH_SHORT).show()
+        })
         setContentView(box)
     }
 }
