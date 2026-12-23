@@ -24,6 +24,7 @@ class AgentService : AccessibilityService() {
     @Volatile private var live = false
     @Volatile private var lastEvent = 0L
     private var speaking = false
+    private var until = 0L
     private var chat = ""
     private var errors = 0
     private val queue = ConcurrentLinkedQueue<String>()
@@ -33,6 +34,8 @@ class AgentService : AccessibilityService() {
     private var ears: SpeechRecognizer? = null
     private val relisten: Runnable = Runnable { listen() }
     private val prefs get() = getSharedPreferences("agent", MODE_PRIVATE)
+    private val audio get() = getSystemService(AUDIO_SERVICE) as AudioManager
+    private fun wakeWord() = prefs.getString("wake", "")!!.lowercase().trim()
 
     private val appNames: String by lazy {
         val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -44,13 +47,11 @@ class AgentService : AccessibilityService() {
         instance = this
         voice = Voice(this) {
             speaking = false
+            until = SystemClock.uptimeMillis() + 8000
             again()
         }
-        orb = Orb(this, {
-            voice?.stop()
-            speaking = false
-            again()
-        }, { endLive() })
+        orb = Orb(this, { tapped() }, { endLive() })
+        refresh()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) { lastEvent = SystemClock.uptimeMillis() }
@@ -64,14 +65,40 @@ class AgentService : AccessibilityService() {
         super.onDestroy()
     }
 
+    fun refresh() {
+        if (wakeWord().isNotEmpty()) {
+            live = true
+            errors = 0
+            again()
+        } else endLive()
+    }
+
+    fun startLive() {
+        live = true
+        errors = 0
+        speak("हाँ, बोलो")
+    }
+
+    private fun tapped() {
+        voice?.stop()
+        speaking = false
+        if (audio.isMusicActive) media(KeyEvent.KEYCODE_MEDIA_PAUSE)
+        until = SystemClock.uptimeMillis() + 8000
+        main.removeCallbacks(relisten)
+        main.postDelayed(relisten, 700)
+    }
+
     override fun onKeyEvent(event: KeyEvent): Boolean {
-        val active = busy || live || voice?.playing == true
+        val talking = live && (wakeWord().isEmpty() || SystemClock.uptimeMillis() < until)
+        val active = busy || voice?.playing == true || talking
         if (active && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 stop = true
                 queue.clear()
                 voice?.stop()
-                endLive()
+                speaking = false
+                until = 0
+                if (wakeWord().isEmpty()) endLive() else again()
                 toast("Stopped")
             }
             return true
@@ -95,12 +122,6 @@ class AgentService : AccessibilityService() {
         }
     }
 
-    fun startLive() {
-        live = true
-        errors = 0
-        speak("हाँ, बोलो")
-    }
-
     private fun endLive() {
         live = false
         speaking = false
@@ -117,22 +138,35 @@ class AgentService : AccessibilityService() {
 
     private fun listen() {
         if (!live || speaking) return
-        orb?.show(if (busy) Color.YELLOW else Color.BLUE)
+        val wake = wakeWord()
+        val awake = wake.isEmpty() || SystemClock.uptimeMillis() < until
+        if (wake.isNotEmpty() && !busy && audio.isMusicActive) {
+            ears?.cancel()
+            orb?.show(Color.GRAY)
+            main.postDelayed(relisten, 2000)
+            return
+        }
+        if (busy) orb?.show(Color.YELLOW)
+        else if (awake) orb?.show(Color.BLUE)
+        else orb?.hide()
         ears?.destroy()
         ears = SpeechRecognizer.createSpeechRecognizer(this)
         ears?.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle?) {
                 errors = 0
                 results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()?.let { heard(it) }
+                    ?.firstOrNull()?.let { handle(it, awake) }
                 again()
             }
             override fun onError(error: Int) {
-                if (error != 6 && error != 7) errors++
-                if (error == 9 || errors > 10) {
+                if (error == 6 || error == 7) errors = 0 else errors++
+                if (error == 9) {
                     endLive()
-                    toast("Live mode off (mic $error)")
-                } else again()
+                    toast("Allow the mic permission")
+                } else {
+                    main.removeCallbacks(relisten)
+                    main.postDelayed(relisten, if (errors > 3) 5000L else 200L)
+                }
             }
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
@@ -143,15 +177,33 @@ class AgentService : AccessibilityService() {
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
         val lang = if (prefs.getBoolean("hindi", true)) "hi-IN" else "en-IN"
+        if (!audio.isMusicActive) {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+            main.postDelayed({
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            }, 700)
+        }
         ears?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang))
     }
 
+    private fun handle(said: String, awake: Boolean) {
+        val wake = wakeWord()
+        val s = said.lowercase()
+        if (wake.isEmpty()) heard(said)
+        else if (s.contains(wake)) {
+            until = SystemClock.uptimeMillis() + 8000
+            val rest = s.substringAfter(wake).trim(' ', ',', '.')
+            if (rest.isEmpty()) speak("हाँ") else heard(rest)
+        } else if (awake && !busy && !audio.isMusicActive) heard(said)
+    }
+
     private fun heard(said: String) {
         val s = said.lowercase()
         if (s in listOf("bye", "बाय", "live band karo")) {
-            endLive()
+            until = 0
+            if (wakeWord().isEmpty()) endLive()
             speak("बाय")
         } else if (s in listOf("stop", "ruko", "रुको", "बंद करो")) {
             stop = true
@@ -169,6 +221,7 @@ class AgentService : AccessibilityService() {
         }
         busy = true
         stop = false
+        until = 0
         voice?.stop()
         speaking = false
         if (live) orb?.show(Color.YELLOW)
@@ -195,6 +248,11 @@ class AgentService : AccessibilityService() {
         prefs.edit().putString(name, (old + line + "\n").takeLast(max)).apply()
     }
 
+    private fun media(code: Int) {
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    }
+
     private fun quick(goal: String): String? {
         val g = goal.lowercase().trim().trimEnd('.', '?', '!')
         if (g in listOf("back", "go back", "पीछे जाओ")) {
@@ -205,12 +263,12 @@ class AgentService : AccessibilityService() {
             performGlobalAction(GLOBAL_ACTION_HOME)
             return "ठीक है"
         }
-        if (g in listOf("play", "pause", "चलाओ", "पॉज़")) {
-            val code = if (g == "play" || g == "चलाओ") KeyEvent.KEYCODE_MEDIA_PLAY
-                else KeyEvent.KEYCODE_MEDIA_PAUSE
-            val audio = getSystemService(AUDIO_SERVICE) as AudioManager
-            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        if (g in listOf("play", "चलाओ")) {
+            media(KeyEvent.KEYCODE_MEDIA_PLAY)
+            return "ठीक है"
+        }
+        if (g in listOf("pause", "पॉज़")) {
+            media(KeyEvent.KEYCODE_MEDIA_PAUSE)
             return "ठीक है"
         }
         Regex("^search (.+) on (youtube|yt)$").find(g)?.let {
