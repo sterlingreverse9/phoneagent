@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.media.AudioManager
 import android.net.Uri
 import android.os.*
-import android.speech.*
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -15,7 +14,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.ConcurrentLinkedQueue
 
 class AgentService : AccessibilityService() {
     companion object { var instance: AgentService? = null }
@@ -27,13 +25,20 @@ class AgentService : AccessibilityService() {
     private var once = false
     private var until = 0L
     private var chat = ""
+    @Volatile private var job = 0
     private var errors = 0
-    private val queue = ConcurrentLinkedQueue<String>()
     private val main = Handler(Looper.getMainLooper())
     private var voice: Voice? = null
     private var orb: Orb? = null
-    private var ears: SpeechRecognizer? = null
-    private val relisten: Runnable = Runnable { listen() }
+    private var ears: Ears? = null
+    private val relisten: Runnable = object : Runnable {
+        override fun run() {
+            if (!live) return
+            listen()
+            main.postDelayed(this, 1000)
+        }
+    }
+    private val giveUp = Runnable { if (once && !busy) endLive() }
     private val prefs get() = getSharedPreferences("agent", MODE_PRIVATE)
     private val audio get() = getSystemService(AUDIO_SERVICE) as AudioManager
     private fun wakeWord() = prefs.getString("wake", "")!!.lowercase().trim()
@@ -79,6 +84,8 @@ class AgentService : AccessibilityService() {
         live = true
         errors = 0
         tapped()
+        main.removeCallbacks(giveUp)
+        main.postDelayed(giveUp, 12000)
     }
 
     fun startLive() {
@@ -103,7 +110,8 @@ class AgentService : AccessibilityService() {
         if (active && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 stop = true
-                queue.clear()
+                job++
+                busy = false
                 voice?.stop()
                 speaking = false
                 until = 0
@@ -124,7 +132,6 @@ class AgentService : AccessibilityService() {
         main.post {
             speaking = live
             if (live) {
-                ears?.cancel()
                 orb?.show(Color.GREEN)
             }
             voice?.say(msg, live, prefs.getString("sarvam", "")!!)
@@ -136,158 +143,86 @@ class AgentService : AccessibilityService() {
         once = false
         speaking = false
         main.removeCallbacks(relisten)
-        ears?.destroy()
+        main.removeCallbacks(giveUp)
+        ears?.stop()
         ears = null
         orb?.hide()
     }
 
     private fun again() {
         main.removeCallbacks(relisten)
-        if (live) main.postDelayed(relisten, 200)
+        if (live) main.post(relisten)
     }
 
     private fun listen() {
-        if (!live || speaking || (once && busy)) return
+        if (!live) return
         val wake = wakeWord()
         val awake = wake.isEmpty() || SystemClock.uptimeMillis() < until
-        if (wake.isNotEmpty() && !busy && audio.isMusicActive) {
-            ears?.cancel()
-            orb?.show(Color.GRAY)
-            main.postDelayed(relisten, 2000)
-            return
-        }
-        if (busy) orb?.show(Color.YELLOW)
+        if (speaking) orb?.show(Color.GREEN)
+        else if (audio.isMusicActive) orb?.show(Color.GRAY)
+        else if (busy) orb?.show(Color.YELLOW)
         else if (awake) orb?.show(Color.BLUE)
         else orb?.hide()
-        ears?.destroy()
-        ears = SpeechRecognizer.createSpeechRecognizer(this)
-        var early = false
-        ears?.setRecognitionListener(object : RecognitionListener {
-            override fun onResults(results: Bundle?) {
-                errors = 0
-                results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()?.let { handle(it, awake, early) }
-                again()
-            }
-            override fun onError(error: Int) {
-                if (error == 6 || error == 7) errors = 0 else errors++
-                if (once && (error == 6 || error == 7)) {
-                    endLive()
-                } else if (error == 9) {
-                    endLive()
-                    toast("Allow the mic permission")
-                } else {
-                    main.removeCallbacks(relisten)
-                    main.postDelayed(relisten, if (errors > 3) 5000L else 200L)
-                }
-            }
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: Bundle?) {
-                if (early || busy || !awake) return
-                val said = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull() ?: return
-                early = openEarly(said)
-            }
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        val lang = if (prefs.getBoolean("hindi", true)) "hi-IN" else "en-IN"
-        if (!audio.isMusicActive) {
-            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-            main.postDelayed({
-                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-            }, 700)
+        if (ears == null) {
+            ears = Ears(
+                { prefs.getString("sarvam", "")!! },
+                { prefs.getBoolean("hindi", true) },
+                { speaking || voice?.playing == true || audio.isMusicActive },
+                { said -> main.post { if (live) handle(said) } },
+                { problem -> toast(problem) }
+            ).also { it.start() }
         }
-        ears?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
-            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true))
     }
 
-    private fun openEarly(said: String): Boolean {
-        var s = said.lowercase()
+    private fun handle(said: String) {
         val wake = wakeWord()
-        if (wake.isNotEmpty() && s.contains(wake)) s = s.substringAfter(wake).trim(' ', ',', '.')
-        val names = mapOf("yt" to "youtube", "यूट्यूब" to "youtube", "जीमेल" to "gmail",
-            "व्हाट्सएप" to "whatsapp", "क्रोम" to "chrome", "इंस्टाग्राम" to "instagram")
-        for ((hindiName, english) in names) s = s.replace(hindiName, english)
-        val found = Regex("^(?:open|ओपन) (.+)").find(s) ?: Regex("^(.+?) (?:kholo|खोलो)").find(s)
-            ?: return false
-        val words = found.groupValues[1].split(" ")
-        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val labels = packageManager.queryIntentActivities(i, 0)
-            .map { it.loadLabel(packageManager).toString().lowercase() }
-        for (n in minOf(3, words.size) downTo 1) {
-            val name = words.take(n).joinToString(" ")
-            if (name in labels) {
-                val maybeLonger = words.size == n && labels.any { it.startsWith("$name ") }
-                return !maybeLonger && openApp(name, true)
-            }
-        }
-        return false
-    }
-
-    private fun handle(said: String, awake: Boolean, early: Boolean) {
-        val wake = wakeWord()
-        val s = said.lowercase()
-        if (wake.isEmpty()) heard(said)
+        val s = said.lowercase().trim().trimEnd('.', '?', '!', '।')
+        if (s.isEmpty()) return
+        if (wake.isEmpty()) heard(s)
         else if (s.contains(wake)) {
             until = SystemClock.uptimeMillis() + 8000
             val rest = s.substringAfter(wake).trim(' ', ',', '.')
             if (rest.isEmpty()) speak("हाँ") else heard(rest)
-        } else if (awake && !busy && (early || !audio.isMusicActive)) heard(said)
+        } else if (SystemClock.uptimeMillis() < until) heard(s)
     }
 
-    private fun heard(said: String) {
-        val s = said.lowercase()
+    private fun heard(s: String) {
         if (s in listOf("bye", "बाय", "live band karo")) {
             until = 0
             if (wakeWord().isEmpty()) endLive()
             speak("बाय")
-        } else if (s in listOf("stop", "ruko", "रुको", "बंद करो")) {
-            stop = true
-            queue.clear()
+        } else if (s in listOf("stop", "ruko", "रुको", "स्टॉप", "बंद करो")) {
+            job++
+            busy = false
+            if (once) endLive()
             speak("रुक गया")
-        } else start(said)
+        } else start(s)
     }
 
     fun start(goal: String) {
         if (goal.isBlank()) return
-        if (busy) {
-            queue.add(goal)
-            toast("Next: $goal")
-            return
-        }
+        val mine = ++job
         busy = true
         stop = false
         until = 0
         voice?.stop()
         speaking = false
+        main.removeCallbacks(giveUp)
         if (live) orb?.show(Color.YELLOW)
         val key = prefs.getString("key", "")!!
         Thread {
-            var next: String? = goal
-            while (next != null && !stop) {
-                val task: String = next
-                val reply = try { quick(task) ?: runLoop(task, key) }
-                    catch (e: Exception) { "Error: ${e.message}" }
-                chat = (chat + "User: $task. You: $reply. ").takeLast(600)
-                next = queue.poll()
-                if (!stop) {
-                    if (next == null) {
-                        main.post {
-                            if (once) endLive()
-                            speak(reply)
-                        }
-                    } else toast(reply)
+            val reply = try { quick(goal) ?: runLoop(goal, key, mine) }
+                catch (e: Exception) { "Error: ${e.message}" }
+            main.post {
+                if (mine == job && !stop) {
+                    busy = false
+                    chat = (chat + "You: $reply. ").takeLast(600)
+                    if (once) endLive()
+                    speak(reply)
                 }
             }
-            busy = false
-            queue.poll()?.let { main.post { start(it) } }
         }.start()
+        chat = (chat + "User: $goal. ").takeLast(600)
     }
 
     private fun save(name: String, line: String, max: Int) {
@@ -340,10 +275,10 @@ class AgentService : AccessibilityService() {
         return if (openApp(if (name == "yt") "youtube" else name, true)) "ठीक है" else null
     }
 
-    private fun runLoop(goal: String, key: String): String {
+    private fun runLoop(goal: String, key: String, mine: Int): String {
         var history = ""
         for (step in 1..25) {
-            if (stop) return ""
+            if (stop || mine != job) return ""
             val nodes = mutableListOf<AccessibilityNodeInfo>()
             rootInActiveWindow?.let { collect(it, nodes) }
             val screen = nodes.take(60).mapIndexed { i, n ->
@@ -371,7 +306,7 @@ remember: only a lasting fact the user said about themselves or their phone, nev
 If the user asked for several tasks, do all of them in order before done. Never repeat finished steps."""
             val hard = listOf(" and ", " then ", " aur ", " और ", " फिर ").any { goal.lowercase().contains(it) }
             val a = ask(prompt, key, hard)
-            if (stop) return ""
+            if (stop || mine != job) return ""
             val fact = a.optString("remember")
             if (fact.isNotBlank() && !prefs.getString("facts", "")!!.contains(fact)) save("facts", fact, 800)
             val action = a.getString("action")
