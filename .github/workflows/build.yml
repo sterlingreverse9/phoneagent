@@ -12,6 +12,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
+      - env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+        run: |
+          test -n "$KEYSTORE" || { echo "::error::Add the KEYSTORE secret first"; exit 1; }
+          echo "$KEYSTORE" | base64 -d > app/debug.keystore
       - run: |
           set -o pipefail
           gradle assembleDebug 2>&1 | tee log.txt || {
