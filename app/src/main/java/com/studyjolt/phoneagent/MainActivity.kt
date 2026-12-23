@@ -15,13 +15,14 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 40, 40, 40)
         }
-        fun field(label: String, name: String) = EditText(this).apply {
+        fun field(label: String, name: String, secret: Boolean) = EditText(this).apply {
             hint = label
-            inputType = 129
+            if (secret) inputType = 129
             setText(prefs.getString(name, ""))
         }
-        val key = field("Gemini API key", "key")
-        val sarvam = field("Sarvam API key", "sarvam")
+        val key = field("Gemini API key", "key", true)
+        val sarvam = field("Sarvam API key", "sarvam", true)
+        val wake = field("Wake word (empty = off)", "wake", false)
         val goal = EditText(this).apply { hint = "What should I do?" }
         val hindi = CheckBox(this).apply {
             text = "Listen in Hindi"
@@ -35,13 +36,15 @@ class MainActivity : Activity() {
             prefs.edit()
                 .putString("key", key.text.toString().trim())
                 .putString("sarvam", sarvam.text.toString().trim())
+                .putString("wake", wake.text.toString().trim())
                 .putBoolean("hindi", hindi.isChecked)
                 .apply()
             val s = AgentService.instance
             if (s == null) Toast.makeText(this, "Turn on Accessibility first", Toast.LENGTH_LONG).show()
             else use(s)
         }
-        listOf(key, sarvam, goal, hindi).forEach { box.addView(it) }
+        listOf(key, sarvam, wake, goal, hindi).forEach { box.addView(it) }
+        box.addView(button("Save wake word") { agent { it.refresh() } })
         box.addView(button("Turn on Accessibility") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
